@@ -55,7 +55,7 @@ public:
 
     // ---- per MoE layer (all calls are asynchronous) ----
     // 1) on st0 after router + down projection: send ids and latent to the peer and start its expert kernels.
-    void dispatch(int moe_slot, int T, const int32_t* d_ids0, const __nv_bfloat16* d_lat0, float clamp, cudaStream_t st0);
+    void dispatch(int moe_slot, int T, const int32_t* d_ids0, const __nv_bfloat16* d_lat0, float clamp, cudaStream_t st0, const float* d_wts0 = nullptr);
     // 2) on st0: this card's own pairs (the engine passes its scratch / e8p table)
     void run_local(int moe_slot, int T, const int32_t* d_ids0, const __nv_bfloat16* d_lat0, float clamp, const uint8_t* d_e8p0,
                    ExpertScratch& xs0, cudaStream_t st0);
@@ -87,21 +87,24 @@ private:
     ExpDesc* d_tab1_ = nullptr;
     uint8_t* d_e8p1_ = nullptr;
     int32_t* d_ids1_ = nullptr;
+    float* d_wts1_ = nullptr;
+    float* d_yred1_ = nullptr;
     __nv_bfloat16* d_lat1_ = nullptr;
     ExpertScratch xs1_;
     // primary (dev0) side
     uint8_t* d_sec0_ = nullptr;
     ExpDesc* d_tab0_ = nullptr;
     uint8_t* d_own1_ = nullptr;  // [n_moe * n_exp] 1 = peer owns it
-    float* d_yp0_ = nullptr;     // peer rows landing buffer [T*10, 768]
+    float* d_yp0_ = nullptr;     // peer rows landing buffer [T*10, 768] (or reduced [T, 768] when d_wts0 != nullptr)
     cudaStream_t s0c_ = nullptr; // dev0 copy stream (staged return path)
     // staging (no P2P)
-    uint8_t* h_disp_ = nullptr;  // [T*10 ids | T*768 bf16]
+    uint8_t* h_disp_ = nullptr;  // [T*10 ids | T*10 wts | T*768 bf16]
     float* h_ret_ = nullptr;     // [T*10, 768]
     cudaEvent_t ev_in_ = nullptr, ev_out_ = nullptr, ev_yp_ = nullptr, ev_merge_ = nullptr;
     bool merge_recorded_ = false;
+    bool reduced_last_ = false;
     bool inited_ = false;
-    size_t sz_ids_ = 0, sz_lat_ = 0, sz_y_ = 0;
+    size_t sz_ids_ = 0, sz_wts_ = 0, sz_lat_ = 0, sz_y_ = 0;
 };
 
 }  // namespace ncx
