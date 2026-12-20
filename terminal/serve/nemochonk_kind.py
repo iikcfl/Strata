@@ -393,6 +393,40 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         if pw_val and pw_val.isdigit() and int(pw_val) > 0 and "--cpu-threads" not in args:
             args += ["--cpu-threads", pw_val]
     out = memory_args(_pack_keys(args, cfg, [str(a) for a in mine]), cfg, [str(a) for a in mine])
+    model = next((str(out[i + 1]) for i, a in enumerate(out[:-1]) if a == "--model"), "")
+    if model.lower().endswith(".strata") and str(cfg.get("backend") or "cuda").lower() == "cuda":
+        if len(_gpu_indices(cfg)) > 1 and "--peer-auto" not in out and "--peer-device" not in out:
+            out = [*out, "--peer-auto"]
+        par = cfg.get("parallel")
+        try:
+            par_n = int(par) if par is not None else 1
+        except (TypeError, ValueError):
+            par_n = 1
+        if par_n >= 2 and "--batch" not in out and "--parallel" not in out:
+            out = [*out, "--batch", str(min(8, par_n))]
+        has_batch = ("--batch" in out or "--parallel" in out or par_n >= 2)
+        env_bmtp = (cfg.get("env") or {}).get("STRATA_BATCH_MTP", os.environ.get("STRATA_BATCH_MTP"))
+        if "--batch-mtp" not in out:
+            if env_bmtp is not None and str(env_bmtp).strip() != "":
+                try:
+                    k_val = int(str(env_bmtp).strip())
+                    if k_val > 0:
+                        out = [*out, "--batch-mtp", str(min(5, k_val))]
+                except ValueError:
+                    pass
+            elif has_batch and "--dmtp5" in out:
+                out = [*out, "--batch-mtp", "3"]
+        env_cc = (cfg.get("env") or {}).get("STRATA_CONVERSATION_CACHE_MIB", os.environ.get("STRATA_CONVERSATION_CACHE_MIB"))
+        if "--conversation-cache-mib" not in out:
+            if env_cc is not None and str(env_cc).strip() != "":
+                try:
+                    cc_val = int(str(env_cc).strip())
+                    if cc_val > 0:
+                        out = [*out, "--conversation-cache-mib", str(cc_val)]
+                except ValueError:
+                    pass
+            elif has_batch:
+                out = [*out, "--conversation-cache-mib", "16384"]
     if announce:
         note = drafting_default_note(cfg, out)
         if note:

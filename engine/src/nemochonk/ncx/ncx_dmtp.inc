@@ -293,6 +293,31 @@ bool Engine::load_dmtp(const std::string& path) {
     if (!d_amax_id) { d_amax_id = dalloc<int32_t>(8); d_amax_val = dalloc<float>(8); }
     m.dcut = acfg.dcut;
     m.loaded = true;
+    // Per-slot INT8 MTP KV rings + h_prev for --batch N > 1 (tiny ~4.1 MiB/slot)
+    if (!slots.empty()) {
+        slots[0].mtp_kc_i8 = m.kc_i8;
+        slots[0].mtp_vc_i8 = m.vc_i8;
+        slots[0].mtp_ks_f32 = m.ks_f32;
+        slots[0].mtp_vs_f32 = m.vs_f32;
+        slots[0].mtp_h_prev = m.h_prev;
+        slots[0].mtp_mpos = m.mpos;
+        slots[0].mtp_mpos_lo = m.mpos_lo;
+        slots[0].mtp_ring_max_written = m.ring_max_written;
+        slots[0].mtp_anchor_ready = m.anchor_ready;
+        for (int s = 1; s < (int)slots.size(); ++s) {
+            auto& sl = slots[(size_t)s];
+            sl.mtp_kc_i8 = dalloc<int8_t>((size_t)m.W_mtp * ATT_HD, &bytes_state);
+            sl.mtp_vc_i8 = dalloc<int8_t>((size_t)m.W_mtp * ATT_HD, &bytes_state);
+            sl.mtp_ks_f32 = dalloc<float>((size_t)m.W_mtp, &bytes_state);
+            sl.mtp_vs_f32 = dalloc<float>((size_t)m.W_mtp, &bytes_state);
+            sl.mtp_h_prev = dalloc<bf16>(H, &bytes_state);
+            sl.mtp_mpos = 0;
+            sl.mtp_mpos_lo = 0;
+            sl.mtp_ring_max_written = 0;
+            sl.mtp_anchor_ready = false;
+        }
+        cur_mtp_slot = 0;
+    }
     size_t fb_after = 0, tb_after = 0;
     ncx_mem_info(&fb_after, &tb_after);
     const double mtp_delta_mib = ((double)(tb_after - fb_after) - (double)used_before) / 1048576.0;
@@ -551,10 +576,40 @@ void Engine::mtp_forward(const int* tok, const bf16* hidden, int N, const bf16* 
 
 void Engine::argmax_rows(int n, int* out) {
     for (int i = 0; i < n; ++i) nc_argmax_f32(d_logits + (size_t)i * VOCAB, VOCAB, d_amax_id + i, d_amax_val + i, st);
-    int32_t r[8] = {};
+    int32_t r[64] = {};
     CK(cudaMemcpyAsync(r, d_amax_id, (size_t)n * 4, cudaMemcpyDeviceToHost, st));
     CK(cudaStreamSynchronize(st));
     for (int i = 0; i < n; ++i) out[i] = (int)r[i];
+}
+
+// GPU candidate extraction for n logits rows (NCX_SAMPLE_GPU=1): entries within `cut` of each row's max
+void Engine::row_cands(int n, float cut, bool have_max) {
+    if (!d_cand_cnt) {
+        const int cap_r = std::max(8, logit_rows);
+        d_cand_cnt = dalloc<int32_t>(cap_r);
+        d_cand_ids = dalloc<int32_t>((size_t)cap_r * CAND_CAP);
+        d_cand_val = dalloc<float>((size_t)cap_r * CAND_CAP);
+        h_cand_cnt.resize((size_t)cap_r);
+        h_cand_ids.resize((size_t)cap_r * CAND_CAP);
+        h_cand_val.resize((size_t)cap_r * CAND_CAP);
+    }
+    if (!have_max) {
+        for (int i = 0; i < n; ++i) nc_argmax_f32(d_logits + (size_t)i * VOCAB, VOCAB, d_amax_id + i, d_amax_val + i, st);
+    }
+    for (int i = 0; i < n; ++i) {
+        ncx::launch_row_cands(d_logits + (size_t)i * VOCAB, VOCAB, d_amax_val + i, cut, CAND_CAP,
+                              d_cand_cnt + i, d_cand_ids + (size_t)i * CAND_CAP, d_cand_val + (size_t)i * CAND_CAP, st);
+    }
+    CK(cudaMemcpyAsync(h_cand_cnt.data(), d_cand_cnt, (size_t)n * 4, cudaMemcpyDeviceToHost, st));
+    CK(cudaStreamSynchronize(st));
+    for (int i = 0; i < n; ++i) {
+        const int c = h_cand_cnt[(size_t)i];
+        if (c >= 1 && c <= CAND_CAP) {
+            CK(cudaMemcpyAsync(h_cand_ids.data() + (size_t)i * CAND_CAP, d_cand_ids + (size_t)i * CAND_CAP, (size_t)c * 4, cudaMemcpyDeviceToHost, st));
+            CK(cudaMemcpyAsync(h_cand_val.data() + (size_t)i * CAND_CAP, d_cand_val + (size_t)i * CAND_CAP, (size_t)c * 4, cudaMemcpyDeviceToHost, st));
+        }
+    }
+    CK(cudaStreamSynchronize(st));
 }
 
 // greedy generation; use_spec=false is the plain T=1 path (same entry point so the two can be compared)

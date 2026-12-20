@@ -343,7 +343,9 @@ def max_parallel(family: str | None, vendor: str | None = None) -> int:
     """The most slots the engine of this family really runs (one card)."""
     if family == "inkling-2-mini":
         return INKLING_MAX_PARALLEL
-    if family in ("hy4-flash", "ling-3.2-air", "nemochonk"):
+    if family == "nemochonk":
+        return 8
+    if family in ("hy4-flash", "ling-3.2-air"):
         return 1
     return QWEN_WINDOW.get(str(vendor or "").lower(), QWEN_WINDOW_OTHER)
 
@@ -464,9 +466,8 @@ def check_parallel(s: LaunchSettings, *, vram_gb: float | None, fitted: int | No
                               "Other requests wait their turn. Inkling-2-Mini runs up to 64 at once."))
         return out
     if s.family == "nemochonk":
-        if int(s.parallel) > 1:
-            out.append(Notice("warn", f"NemoChonk-Nano-95B-A7B answers one request at a time with this engine, so --parallel {s.parallel} is not used.",
-                              "Other requests wait their turn. Inkling-2-Mini runs up to 64 at once."))
+        if int(s.parallel) > 8:
+            out.append(Notice("warn", f"NemoChonk-Nano-95B-A7B runs at most 8 concurrent slots; --parallel {s.parallel} will be clamped to 8.", ""))
         return out
     if s.family == "qwen4-35b-a3b":
         return qwen4_parallel_notices(s, vram_gb=vram_gb, ram_gb=ram_gb, vendor=vendor)
