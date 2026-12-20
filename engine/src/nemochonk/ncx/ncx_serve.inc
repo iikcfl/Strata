@@ -223,6 +223,186 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         for (int s = 0; s < nslots; ++s) if (act[(size_t)s].active) return true;
         return false;
     };
+    auto step_active_slots = [&]() {
+        // ---- one batched decode step across all active slots ----
+        std::vector<int> sids, in_toks;
+        sids.reserve((size_t)nslots);
+        in_toks.reserve((size_t)nslots);
+        for (int s = 0; s < nslots; ++s) {
+            if (!act[(size_t)s].active) continue;
+            if (q.bstop[s].load()) {
+                e.bind_slot(s);
+                cur_img = act[(size_t)s].has_img;
+                add_ckpt_slot(s);
+                const double tg_ms = (now_s() - act[(size_t)s].tg0) * 1000.0;
+                if (act[(size_t)s].drafted > 0)
+                    std::printf("BDONE %d %d cancel %.2f drafts=%llu:%llu\n", s, act[(size_t)s].gen_cnt, tg_ms, act[(size_t)s].drafted, act[(size_t)s].accepted);
+                else
+                    std::printf("BDONE %d %d cancel %.2f\n", s, act[(size_t)s].gen_cnt, tg_ms);
+                act[(size_t)s].active = false;
+                q.bstop[s].store(false);
+                continue;
+            }
+            sids.push_back(s);
+            in_toks.push_back(act[(size_t)s].next_tok);
+        }
+        if (!sids.empty()) {
+            const int B = (int)sids.size();
+            bool use_bmtp = (e.batch_mtp_k > 0);
+            if (use_bmtp) {
+                bool any_elig = false;
+                for (int b = 0; b < B; ++b) {
+                    const int s = sids[(size_t)b];
+                    const auto& as = act[(size_t)s];
+                    if (as.temp <= 0.f && as.gen_cnt + 1 < as.max_new && e.slots[(size_t)s].pos + 2 < e.max_ctx && e.slots[(size_t)s].d_rb) {
+                        any_elig = true;
+                        break;
+                    }
+                }
+                use_bmtp = any_elig;
+            }
+            if (use_bmtp) {
+                std::vector<int> pos0((size_t)B), slot_lens((size_t)B), v_toks;
+                std::vector<std::vector<int>> drafts((size_t)B);
+                for (int b = 0; b < B; ++b) {
+                    const int s = sids[(size_t)b];
+                    auto& as = act[(size_t)s];
+                    pos0[(size_t)b] = e.slots[(size_t)s].pos;
+                    // Keep total verified rows T_tot <= 8 so trunk qlin stays on row-invariant M <= 8 gemv_dm (bit-exact + fast)
+                    const int k_win = (B >= 2) ? std::max(0, (8 / B) - 1) : e.batch_mtp_k;
+                    const int k_cap = std::min(std::min(e.batch_mtp_k, k_win), std::min(as.max_new - as.gen_cnt - 1, e.max_ctx - pos0[(size_t)b] - 2));
+                    if (as.temp <= 0.f && k_cap >= 1 && e.slots[(size_t)s].d_rb) {
+                        ncx_lookup_draft(slot_live[(size_t)s], as.next_tok, k_cap, drafts[(size_t)b]);
+                        if (!drafts[(size_t)b].empty()) {
+                            if (e.slots[(size_t)s].mtp_live && e.mtp.loaded) {
+                                e.bind_mtp_slot(s);
+                                mtp_kv_only(e, &as.next_tok, e.mtp.h_prev, 1);
+                            }
+                        } else if (e.slots[(size_t)s].mtp_live && e.mtp.loaded) {
+                            e.bind_mtp_slot(s);
+                            float p1 = 0.f;
+                            mtp_chain(e, as.next_tok, k_cap, drafts[(size_t)b], p1);
+                            if ((int)drafts[(size_t)b].size() > k_cap) drafts[(size_t)b].resize((size_t)k_cap);
+                        }
+                    } else if (e.slots[(size_t)s].mtp_live && e.mtp.loaded) {
+                        e.bind_mtp_slot(s);
+                        mtp_kv_only(e, &as.next_tok, e.mtp.h_prev, 1);
+                    }
+                    v_toks.push_back(as.next_tok);
+                    for (int dt : drafts[(size_t)b]) v_toks.push_back(dt);
+                    slot_lens[(size_t)b] = 1 + (int)drafts[(size_t)b].size();
+                    as.drafted += (unsigned long long)drafts[(size_t)b].size();
+                }
+                const int T_tot = (int)v_toks.size();
+                e.record_hist = true;
+                e.forward_batch_var(v_toks.data(), T_tot, sids.data(), slot_lens.data(), B);
+                e.record_hist = false;
+                e.logits(0, T_tot);
+                std::vector<int> am((size_t)T_tot);
+                e.argmax_rows(T_tot, am.data());
+                int row_off = 0;
+                for (int b = 0; b < B; ++b) {
+                    const int s = sids[(size_t)b];
+                    auto& as = act[(size_t)s];
+                    const int Lb = slot_lens[(size_t)b];
+                    const int Kb = (int)drafts[(size_t)b].size();
+                    if (as.temp > 0.f) {
+                        CK(cudaMemcpy(row.data(), e.d_logits + (size_t)row_off * VOCAB, (size_t)VOCAB * 4, cudaMemcpyDeviceToHost));
+                        am[(size_t)row_off] = ncx_sample(row, as.temp, as.top_p, as.min_p, as.top_k, as.rng);
+                    }
+                    int n_acc = 0;
+                    while (n_acc < Kb && am[(size_t)(row_off + n_acc)] == drafts[(size_t)b][(size_t)n_acc]) ++n_acc;
+                    as.accepted += (unsigned long long)n_acc;
+                    if (e.slots[(size_t)s].d_rb)
+                        nc_rollback_copy(e.slots[(size_t)s].d_rb, e.slots[(size_t)s].n_rb, n_acc, e.slots[(size_t)s].rb_max, e.st);
+                    e.slots[(size_t)s].pos = pos0[(size_t)b] + n_acc + 1;
+                    if (e.cur_slot == s) e.pos = e.slots[(size_t)s].pos;
+                    slot_live[(size_t)s].push_back(as.next_tok);
+                    for (int j = 0; j < n_acc; ++j) slot_live[(size_t)s].push_back(drafts[(size_t)b][(size_t)j]);
+                    bool finished = false;
+                    const char* fin = "length";
+                    for (int j = 0; j < n_acc && !finished; ++j) {
+                        const int tok = drafts[(size_t)b][(size_t)j];
+                        as.gen_cnt += 1;
+                        std::printf("BT %d %d\n", s, tok);
+                        if (tok == 2) { finished = true; fin = "stop"; }
+                        else if (as.gen_cnt >= as.max_new) { finished = true; fin = "length"; }
+                    }
+                    const int bonus = am[(size_t)(row_off + n_acc)];
+                    if (!finished) {
+                        as.gen_cnt += 1;
+                        std::printf("BT %d %d\n", s, bonus);
+                        if (bonus == 2) { finished = true; fin = "stop"; }
+                        else if (q.bstop[s].load()) { finished = true; fin = "cancel"; }
+                        else if (as.gen_cnt >= as.max_new || e.slots[(size_t)s].pos + 1 >= e.max_ctx) { finished = true; fin = "length"; }
+                    }
+                    if (!finished && e.slots[(size_t)s].mtp_live && e.mtp.loaded) {
+                        e.bind_mtp_slot(s);
+                        if (n_acc > 0) mtp_kv_only(e, drafts[(size_t)b].data(), e.d_final_h + (size_t)row_off * H, n_acc);
+                        CK(cudaMemcpyAsync(e.mtp.h_prev, e.d_final_h + (size_t)(row_off + n_acc) * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, e.st));
+                    }
+                    if (finished) {
+                        e.bind_slot(s);
+                        cur_img = as.has_img;
+                        add_ckpt_slot(s);
+                        const double tg_ms = (now_s() - as.tg0) * 1000.0;
+                        if (as.drafted > 0)
+                            std::printf("BDONE %d %d %s %.2f drafts=%llu:%llu\n", s, as.gen_cnt, fin, tg_ms, as.drafted, as.accepted);
+                        else
+                            std::printf("BDONE %d %d %s %.2f\n", s, as.gen_cnt, fin, tg_ms);
+                        as.active = false;
+                        q.bstop[s].store(false);
+                    } else {
+                        as.next_tok = bonus;
+                    }
+                    row_off += Lb;
+                }
+                std::fflush(stdout);
+                return;
+            }
+            e.forward_batch(in_toks.data(), sids.data(), B);
+            for (int b = 0; b < B; ++b) slot_live[(size_t)sids[(size_t)b]].push_back(in_toks[(size_t)b]);
+            e.logits(0, B);
+            bool all_greedy = true;
+            for (int b = 0; b < B; ++b) if (act[(size_t)sids[(size_t)b]].temp > 0.f) { all_greedy = false; break; }
+            std::vector<int> am((size_t)B);
+            if (all_greedy) {
+                e.argmax_rows(B, am.data());
+            } else {
+                e.argmax_rows(B, am.data());
+                for (int b = 0; b < B; ++b) {
+                    auto& as = act[(size_t)sids[(size_t)b]];
+                    if (as.temp > 0.f) {
+                        CK(cudaMemcpy(row.data(), e.d_logits + (size_t)b * VOCAB, (size_t)VOCAB * 4, cudaMemcpyDeviceToHost));
+                        am[(size_t)b] = ncx_sample(row, as.temp, as.top_p, as.min_p, as.top_k, as.rng);
+                    }
+                }
+            }
+            for (int b = 0; b < B; ++b) {
+                const int s = sids[(size_t)b];
+                auto& as = act[(size_t)s];
+                const int tok = am[(size_t)b];
+                as.gen_cnt += 1;
+                std::printf("BT %d %d\n", s, tok);
+                const bool is_eos = (tok == 2);
+                const bool is_cancel = q.bstop[s].load();
+                const bool is_len = (as.gen_cnt >= as.max_new) || (e.slots[(size_t)s].pos + 1 >= e.max_ctx);
+                if (is_eos || is_cancel || is_len) {
+                    const char* fin = is_eos ? "stop" : is_cancel ? "cancel" : "length";
+                    e.bind_slot(s);
+                    cur_img = as.has_img;
+                    add_ckpt_slot(s);
+                    const double tg_ms = (now_s() - as.tg0) * 1000.0;
+                    std::printf("BDONE %d %d %s %.2f\n", s, as.gen_cnt, fin, tg_ms);
+                    as.active = false;
+                    q.bstop[s].store(false);
+                } else {
+                    as.next_tok = tok;
+                }
+            }
+        }
+        std::fflush(stdout);
+    };
 
     uint64_t gen_seq = 0;
     for (;;) {
@@ -241,184 +421,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             }
         }
         if (line.empty() && any_active()) {
-            // ---- one batched decode step across all active slots ----
-            std::vector<int> sids, in_toks;
-            sids.reserve((size_t)nslots);
-            in_toks.reserve((size_t)nslots);
-            for (int s = 0; s < nslots; ++s) {
-                if (!act[(size_t)s].active) continue;
-                if (q.bstop[s].load()) {
-                    e.bind_slot(s);
-                    cur_img = act[(size_t)s].has_img;
-                    add_ckpt_slot(s);
-                    const double tg_ms = (now_s() - act[(size_t)s].tg0) * 1000.0;
-                    if (act[(size_t)s].drafted > 0)
-                        std::printf("BDONE %d %d cancel %.2f drafts=%llu:%llu\n", s, act[(size_t)s].gen_cnt, tg_ms, act[(size_t)s].drafted, act[(size_t)s].accepted);
-                    else
-                        std::printf("BDONE %d %d cancel %.2f\n", s, act[(size_t)s].gen_cnt, tg_ms);
-                    act[(size_t)s].active = false;
-                    q.bstop[s].store(false);
-                    continue;
-                }
-                sids.push_back(s);
-                in_toks.push_back(act[(size_t)s].next_tok);
-            }
-            if (!sids.empty()) {
-                const int B = (int)sids.size();
-                bool use_bmtp = (e.batch_mtp_k > 0);
-                if (use_bmtp) {
-                    bool any_elig = false;
-                    for (int b = 0; b < B; ++b) {
-                        const int s = sids[(size_t)b];
-                        const auto& as = act[(size_t)s];
-                        if (as.temp <= 0.f && as.gen_cnt + 1 < as.max_new && e.slots[(size_t)s].pos + 2 < e.max_ctx && e.slots[(size_t)s].d_rb) {
-                            any_elig = true;
-                            break;
-                        }
-                    }
-                    use_bmtp = any_elig;
-                }
-                if (use_bmtp) {
-                    std::vector<int> pos0((size_t)B), slot_lens((size_t)B), v_toks;
-                    std::vector<std::vector<int>> drafts((size_t)B);
-                    for (int b = 0; b < B; ++b) {
-                        const int s = sids[(size_t)b];
-                        auto& as = act[(size_t)s];
-                        pos0[(size_t)b] = e.slots[(size_t)s].pos;
-                        // Keep total verified rows T_tot <= 8 so trunk qlin stays on row-invariant M <= 8 gemv_dm (bit-exact + fast)
-                        const int k_win = (B >= 2) ? std::max(0, (8 / B) - 1) : e.batch_mtp_k;
-                        const int k_cap = std::min(std::min(e.batch_mtp_k, k_win), std::min(as.max_new - as.gen_cnt - 1, e.max_ctx - pos0[(size_t)b] - 2));
-                        if (as.temp <= 0.f && k_cap >= 1 && e.slots[(size_t)s].d_rb) {
-                            ncx_lookup_draft(slot_live[(size_t)s], as.next_tok, k_cap, drafts[(size_t)b]);
-                            if (!drafts[(size_t)b].empty()) {
-                                if (e.slots[(size_t)s].mtp_live && e.mtp.loaded) {
-                                    e.bind_mtp_slot(s);
-                                    mtp_kv_only(e, &as.next_tok, e.mtp.h_prev, 1);
-                                }
-                            } else if (e.slots[(size_t)s].mtp_live && e.mtp.loaded) {
-                                e.bind_mtp_slot(s);
-                                float p1 = 0.f;
-                                mtp_chain(e, as.next_tok, k_cap, drafts[(size_t)b], p1);
-                                if ((int)drafts[(size_t)b].size() > k_cap) drafts[(size_t)b].resize((size_t)k_cap);
-                            }
-                        } else if (e.slots[(size_t)s].mtp_live && e.mtp.loaded) {
-                            e.bind_mtp_slot(s);
-                            mtp_kv_only(e, &as.next_tok, e.mtp.h_prev, 1);
-                        }
-                        v_toks.push_back(as.next_tok);
-                        for (int dt : drafts[(size_t)b]) v_toks.push_back(dt);
-                        slot_lens[(size_t)b] = 1 + (int)drafts[(size_t)b].size();
-                        as.drafted += (unsigned long long)drafts[(size_t)b].size();
-                    }
-                    const int T_tot = (int)v_toks.size();
-                    e.record_hist = true;
-                    e.forward_batch_var(v_toks.data(), T_tot, sids.data(), slot_lens.data(), B);
-                    e.record_hist = false;
-                    e.logits(0, T_tot);
-                    std::vector<int> am((size_t)T_tot);
-                    e.argmax_rows(T_tot, am.data());
-                    int row_off = 0;
-                    for (int b = 0; b < B; ++b) {
-                        const int s = sids[(size_t)b];
-                        auto& as = act[(size_t)s];
-                        const int Lb = slot_lens[(size_t)b];
-                        const int Kb = (int)drafts[(size_t)b].size();
-                        if (as.temp > 0.f) {
-                            CK(cudaMemcpy(row.data(), e.d_logits + (size_t)row_off * VOCAB, (size_t)VOCAB * 4, cudaMemcpyDeviceToHost));
-                            am[(size_t)row_off] = ncx_sample(row, as.temp, as.top_p, as.min_p, as.top_k, as.rng);
-                        }
-                        int n_acc = 0;
-                        while (n_acc < Kb && am[(size_t)(row_off + n_acc)] == drafts[(size_t)b][(size_t)n_acc]) ++n_acc;
-                        as.accepted += (unsigned long long)n_acc;
-                        if (e.slots[(size_t)s].d_rb)
-                            nc_rollback_copy(e.slots[(size_t)s].d_rb, e.slots[(size_t)s].n_rb, n_acc, e.slots[(size_t)s].rb_max, e.st);
-                        e.slots[(size_t)s].pos = pos0[(size_t)b] + n_acc + 1;
-                        if (e.cur_slot == s) e.pos = e.slots[(size_t)s].pos;
-                        slot_live[(size_t)s].push_back(as.next_tok);
-                        for (int j = 0; j < n_acc; ++j) slot_live[(size_t)s].push_back(drafts[(size_t)b][(size_t)j]);
-                        bool finished = false;
-                        const char* fin = "length";
-                        for (int j = 0; j < n_acc && !finished; ++j) {
-                            const int tok = drafts[(size_t)b][(size_t)j];
-                            as.gen_cnt += 1;
-                            std::printf("BT %d %d\n", s, tok);
-                            if (tok == 2) { finished = true; fin = "stop"; }
-                            else if (as.gen_cnt >= as.max_new) { finished = true; fin = "length"; }
-                        }
-                        const int bonus = am[(size_t)(row_off + n_acc)];
-                        if (!finished) {
-                            as.gen_cnt += 1;
-                            std::printf("BT %d %d\n", s, bonus);
-                            if (bonus == 2) { finished = true; fin = "stop"; }
-                            else if (q.bstop[s].load()) { finished = true; fin = "cancel"; }
-                            else if (as.gen_cnt >= as.max_new || e.slots[(size_t)s].pos + 1 >= e.max_ctx) { finished = true; fin = "length"; }
-                        }
-                        if (!finished && e.slots[(size_t)s].mtp_live && e.mtp.loaded) {
-                            e.bind_mtp_slot(s);
-                            if (n_acc > 0) mtp_kv_only(e, drafts[(size_t)b].data(), e.d_final_h + (size_t)row_off * H, n_acc);
-                            CK(cudaMemcpyAsync(e.mtp.h_prev, e.d_final_h + (size_t)(row_off + n_acc) * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, e.st));
-                        }
-                        if (finished) {
-                            e.bind_slot(s);
-                            cur_img = as.has_img;
-                            add_ckpt_slot(s);
-                            const double tg_ms = (now_s() - as.tg0) * 1000.0;
-                            if (as.drafted > 0)
-                                std::printf("BDONE %d %d %s %.2f drafts=%llu:%llu\n", s, as.gen_cnt, fin, tg_ms, as.drafted, as.accepted);
-                            else
-                                std::printf("BDONE %d %d %s %.2f\n", s, as.gen_cnt, fin, tg_ms);
-                            as.active = false;
-                            q.bstop[s].store(false);
-                        } else {
-                            as.next_tok = bonus;
-                        }
-                        row_off += Lb;
-                    }
-                    std::fflush(stdout);
-                    continue;
-                }
-                e.forward_batch(in_toks.data(), sids.data(), B);
-                for (int b = 0; b < B; ++b) slot_live[(size_t)sids[(size_t)b]].push_back(in_toks[(size_t)b]);
-                e.logits(0, B);
-                bool all_greedy = true;
-                for (int b = 0; b < B; ++b) if (act[(size_t)sids[(size_t)b]].temp > 0.f) { all_greedy = false; break; }
-                std::vector<int> am((size_t)B);
-                if (all_greedy) {
-                    e.argmax_rows(B, am.data());
-                } else {
-                    e.argmax_rows(B, am.data());
-                    for (int b = 0; b < B; ++b) {
-                        auto& as = act[(size_t)sids[(size_t)b]];
-                        if (as.temp > 0.f) {
-                            CK(cudaMemcpy(row.data(), e.d_logits + (size_t)b * VOCAB, (size_t)VOCAB * 4, cudaMemcpyDeviceToHost));
-                            am[(size_t)b] = ncx_sample(row, as.temp, as.top_p, as.min_p, as.top_k, as.rng);
-                        }
-                    }
-                }
-                for (int b = 0; b < B; ++b) {
-                    const int s = sids[(size_t)b];
-                    auto& as = act[(size_t)s];
-                    const int tok = am[(size_t)b];
-                    as.gen_cnt += 1;
-                    std::printf("BT %d %d\n", s, tok);
-                    const bool is_eos = (tok == 2);
-                    const bool is_cancel = q.bstop[s].load();
-                    const bool is_len = (as.gen_cnt >= as.max_new) || (e.slots[(size_t)s].pos + 1 >= e.max_ctx);
-                    if (is_eos || is_cancel || is_len) {
-                        const char* fin = is_eos ? "stop" : is_cancel ? "cancel" : "length";
-                        e.bind_slot(s);
-                        cur_img = as.has_img;
-                        add_ckpt_slot(s);
-                        const double tg_ms = (now_s() - as.tg0) * 1000.0;
-                        std::printf("BDONE %d %d %s %.2f\n", s, as.gen_cnt, fin, tg_ms);
-                        as.active = false;
-                        q.bstop[s].store(false);
-                    } else {
-                        as.next_tok = tok;
-                    }
-                }
-            }
-            std::fflush(stdout);
+            step_active_slots();
             continue;
         }
         if (line == "QUIT" || line == "EXIT") break;
@@ -561,9 +564,12 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         int o = reused;
         bool stopped = false;
         double last_pp = t0;
-        const int ppc = (mtp_live || has_img) ? tmax : e.pp_begin(n - o, tmax);  // sp-pp-pool: big prefill chunk on the row scratch borrowed from the cold hot slots (restored by the first decode step)
+        static const int interleave_chunk = std::getenv("NCX_INTERLEAVE_CHUNK") ? std::max(64, std::atoi(std::getenv("NCX_INTERLEAVE_CHUNK"))) : 512;
+        static const int interleave_steps = std::getenv("NCX_INTERLEAVE_STEPS") ? std::max(0, std::atoi(std::getenv("NCX_INTERLEAVE_STEPS"))) : 4;
+        const int ppc = (mtp_live || has_img || (is_bgen && any_active())) ? tmax : e.pp_begin(n - o, tmax);  // sp-pp-pool: big prefill chunk on the row scratch borrowed from the cold hot slots (restored by the first decode step)
         while (o < n) {
-            int T = std::min(ppc, n - o);
+            const int chunk_cap = (is_bgen && interleave_steps > 0 && any_active()) ? std::min(ppc, interleave_chunk) : ppc;
+            int T = std::min(chunk_cap, n - o);
             const int to4k = 4096 - (o % 4096);
             if (to4k < T) T = to4k;
             if (ppc > tmax && T <= 8 && o + T < n) T = std::min(n - o, 9);  // never a decode-sized chunk in the middle of a borrowed prefill (it would end the borrow)
@@ -585,6 +591,12 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                 last_pp = nw;
             }
             if (stop_req()) { stopped = true; break; }
+            if (is_bgen && o < n && interleave_steps > 0 && any_active()) {
+                for (int is = 0; is < interleave_steps && any_active() && !stop_req(); ++is) step_active_slots();
+                e.bind_slot(slot);
+                if (e.mtp.loaded) e.bind_mtp_slot(slot);
+                cur_img = has_img;
+            }
         }
         const double pp_ms = (now_s() - t0) * 1000.0;
         if (stopped) {
