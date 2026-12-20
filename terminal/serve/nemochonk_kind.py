@@ -347,6 +347,10 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
             and isinstance(n_par, int) and not isinstance(n_par, bool) and n_par >= 2
             and "--batch" not in out and "--slots" not in out):
         out = [*out, "--batch", str(min(n_par, 8))]
+    if model.lower().endswith(".strata") and "--batch" in out and "--batch-mtp" not in out:
+        bmtp = str((cfg.get("env") or {}).get("STRATA_BATCH_MTP") or os.environ.get("STRATA_BATCH_MTP") or "").strip()
+        if bmtp.isdigit() and int(bmtp) >= 1:
+            out = [*out, "--batch-mtp", str(min(int(bmtp), 4))]
     return out
 
 
