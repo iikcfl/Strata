@@ -113,6 +113,7 @@ __global__ void __launch_bounds__(256) k_expert_w1_m(const ExpDesc* __restrict__
     extern __shared__ __align__(16) float xs[];
     const int cnt = wl_c[it], s0 = wl_s[it];
     const ExpDesc d = tab[wl_e[it]];
+    if (d.base == nullptr) return;
     if (skip_mx && ncx_bw_ok(d)) return;  // sp-pp-bw: done by k_bw_mm<.., false>
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
     if (warp < COLS / 128) {  // warp w owns latent chunk w of every token row
@@ -173,6 +174,7 @@ __global__ void __launch_bounds__(256) k_expert_w2_m(const ExpDesc* __restrict__
     extern __shared__ __align__(16) float xs[];
     const int cnt = wl_c[it], s0 = wl_s[it];
     const ExpDesc d = tab[wl_e[it]];
+    if (d.base == nullptr) return;
     const uint8_t* base = d.base + d.w2off;
     if (skip_mx && ncx_bw_ok(d)) return;  // sp-pp-bw: done by k_bw_mm<.., true>
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;

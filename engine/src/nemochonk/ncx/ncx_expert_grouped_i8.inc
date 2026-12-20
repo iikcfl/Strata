@@ -288,20 +288,26 @@ __global__ void __launch_bounds__(192) k_zq(const __nv_bfloat16* __restrict__ zb
         if (lane == 0) zs[((size_t)tok * 2 + var) * 8 + warp] = sc;
     }
 }
-static int8_t* g_zq = nullptr;
-static float* g_zs = nullptr;
-static int g_zq_cap = 0;
+static int8_t* g_zq_dev[16] = {};
+static float* g_zs_dev[16] = {};
+static int g_zq_cap_dev[16] = {};
 
 static int g_grouped_i8 = 0;  // 0 = TF32 grouped experts, 1 = int8 activation plane, 2 = two planes (hi * 256 + lo); arch table / NCX_GROUPED_I8
 
 template <bool X16, int NT>
 static void launch_i8_chain(const ExpDesc* tab, const int* d_ids, const int* d_pairs, int np, int K10, float clamp_scale, const uint8_t* e8p, ExpertScratch& sc,
                             const int* order, const int* wl_e, const int* wl_s, const int* wl_c, const int* ng, int need2, cudaStream_t st) {
+    int cur_dev = 0;
+    cudaGetDevice(&cur_dev);
+    cur_dev &= 15;
+    int8_t*& g_zq = g_zq_dev[cur_dev];
+    float*& g_zs = g_zs_dev[cur_dev];
+    int& g_zq_cap = g_zq_cap_dev[cur_dev];
     const size_t smem1 = (size_t)(X16 ? 2 : 1) * (8 * NT) * NCX_I8_XS1 + (8 * NT) * 8 * sizeof(float);
     const size_t smem2 = (size_t)(X16 ? 2 : 1) * (8 * NT) * NCX_I8_XS2 + (8 * NT) * 8 * sizeof(float);
-    static bool attr_set = false;
-    if (!attr_set) {
-        attr_set = true;
+    static bool attr_set_dev[16] = {};
+    if (!attr_set_dev[cur_dev]) {
+        attr_set_dev[cur_dev] = true;
         cudaFuncSetAttribute(k_i8_w1<X16, NT>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem1);
         cudaFuncSetAttribute(k_i8_w2<X16, NT>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem2);
     }
