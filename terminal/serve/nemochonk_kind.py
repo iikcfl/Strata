@@ -340,7 +340,14 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         args = out_args
         if pw_val and pw_val.isdigit() and int(pw_val) > 0 and "--cpu-threads" not in args:
             args += ["--cpu-threads", pw_val]
-    return memory_args(_pack_keys(args, cfg, [str(a) for a in mine]), cfg, [str(a) for a in mine])
+    out = memory_args(_pack_keys(args, cfg, [str(a) for a in mine]), cfg, [str(a) for a in mine])
+    model = next((str(out[i + 1]) for i, a in enumerate(out[:-1]) if a == "--model"), "")
+    n_par = cfg.get("parallel")
+    if (model.lower().endswith(".strata") and str(cfg.get("backend") or "").lower() != "metal"
+            and isinstance(n_par, int) and not isinstance(n_par, bool) and n_par >= 2
+            and "--batch" not in out and "--slots" not in out):
+        out = [*out, "--batch", str(min(n_par, 8))]
+    return out
 
 
 def ready_window(cfg: dict | None) -> float | None:

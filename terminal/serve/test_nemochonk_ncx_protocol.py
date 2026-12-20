@@ -61,6 +61,19 @@ class Info(unittest.TestCase):
         view = nemochonk_kind.stats_view({}, {}, {})
         self.assertIsNone(view["images"])
 
+    def test_ncx_batch_slots_and_engine_args(self):
+        info = self.info(NCX_INFO + " batch_slots=4")
+        self.assertEqual(info.get("batch_slots"), "4")
+        cfg = {"arch": "nemochonk", "backend": "cuda", "parallel": 4,
+               "args": ["--model", "/tmp/NemoChonk-Ultra.strata", "--ctx", "32768"]}
+        args = nemochonk_kind.engine_args(cfg)
+        self.assertIn("--batch", args)
+        self.assertEqual(args[args.index("--batch") + 1], "4")
+        # GGUF (PR engine) does not receive --batch
+        gguf_cfg = {"arch": "nemochonk", "backend": "cuda", "parallel": 4,
+                    "args": ["--model", "/tmp/NemoChonk.gguf", "--ctx", "32768"]}
+        self.assertNotIn("--batch", nemochonk_kind.engine_args(gguf_cfg))
+
 
 if __name__ == "__main__":
     unittest.main()
