@@ -42,9 +42,16 @@ bool Engine::load_dmtp(const std::string& path) {
     d.kn_w = up_bf16(p + "attention.indexer.k_norm.weight", 1, IDX_HD);
     d.kn_b = up_bf16(p + "attention.indexer.k_norm.bias", 1, IDX_HD);
     d.idx_wp = up_bf16(p + "attention.indexer.weights_proj.weight", IDX_HEADS, H);
-    d.kc = dalloc<bf16>((size_t)max_ctx * ATT_HD, &bytes_state);
-    d.vc = dalloc<bf16>((size_t)max_ctx * ATT_HD, &bytes_state);
-    d.ikc = dalloc<bf16>((size_t)max_ctx * IDX_HD, &bytes_state);
+    if (kv_elastic) {
+        d.kc = (bf16*)kv_arena.add((size_t)ATT_HD * 2);
+        d.vc = (bf16*)kv_arena.add((size_t)ATT_HD * 2);
+        d.ikc = (bf16*)kv_arena.add((size_t)IDX_HD * 2);
+        if (!d.kc || !d.vc || !d.ikc) { std::fprintf(stderr, "dmtp5 elastic KV: reservation failed\n"); return false; }
+    } else {
+        d.kc = dalloc<bf16>((size_t)max_ctx * ATT_HD, &bytes_state);
+        d.vc = dalloc<bf16>((size_t)max_ctx * ATT_HD, &bytes_state);
+        d.ikc = dalloc<bf16>((size_t)max_ctx * IDX_HD, &bytes_state);
+    }
     l.ffn_norm = up_bf16(p + "ffn_norm.weight", 1, H);
     l.sc_norm = up_bf16(p + "shortcut_moe_pre_norm.weight", 1, H);
     l.gate = up_bf16(p + "gate.weight", NEXP, H);
@@ -155,6 +162,31 @@ bool Engine::load_dmtp(const std::string& path) {
     if (!d_amax_id) { d_amax_id = dalloc<int32_t>(8); d_amax_val = dalloc<float>(8); }
     m.dcut = acfg.dcut;
     m.loaded = true;
+    if (!slots.empty()) {
+        slots[0].mtp_kc = m.l.dsa.kc;
+        slots[0].mtp_vc = m.l.dsa.vc;
+        slots[0].mtp_ikc = m.l.dsa.ikc;
+        slots[0].mtp_h_prev = m.h_prev;
+        slots[0].mtp_mpos = 0;
+        if (batch_slots >= 2 && batch_mtp_k > 0) {
+            for (int s = 1; s < batch_slots; ++s) {
+                auto& sl = slots[(size_t)s];
+                if (kv_elastic) {
+                    sl.mtp_kc = (bf16*)sl.kv_arena.add((size_t)ATT_HD * 2);
+                    sl.mtp_vc = (bf16*)sl.kv_arena.add((size_t)ATT_HD * 2);
+                    sl.mtp_ikc = (bf16*)sl.kv_arena.add((size_t)IDX_HD * 2);
+                    if (!sl.mtp_kc || !sl.mtp_vc || !sl.mtp_ikc) { std::fprintf(stderr, "dmtp5 elastic KV: slot %d failed\n", s); return false; }
+                } else {
+                    sl.mtp_kc = dalloc<bf16>((size_t)max_ctx * ATT_HD, &bytes_state);
+                    sl.mtp_vc = dalloc<bf16>((size_t)max_ctx * ATT_HD, &bytes_state);
+                    sl.mtp_ikc = dalloc<bf16>((size_t)max_ctx * IDX_HD, &bytes_state);
+                }
+                sl.mtp_h_prev = dalloc<bf16>(H, &bytes_state);
+                sl.mtp_mpos = 0;
+            }
+        }
+    }
+    cur_mtp_slot = 0;
     std::fprintf(stderr, "[ncx] DMTP-5 loaded: MTP block + 512 experts + adapter + 32K head in %.1fs (state history for %d GDP layers)\n", now_s() - t0,
                  (int)(desc.size() / 4));
     return true;
@@ -194,10 +226,10 @@ void Engine::mtp_forward(const int* tok, const bf16* hidden, int N, const bf16* 
 
 void Engine::argmax_rows(int n, int* out) {
     for (int i = 0; i < n; ++i) nc_argmax_f32(d_logits + (size_t)i * VOCAB, VOCAB, d_amax_id + i, d_amax_val + i, st);
-    int32_t r[8] = {};
-    CK(cudaMemcpyAsync(r, d_amax_id, (size_t)n * 4, cudaMemcpyDeviceToHost, st));
+    std::vector<int32_t> r((size_t)n, 0);
+    CK(cudaMemcpyAsync(r.data(), d_amax_id, (size_t)n * 4, cudaMemcpyDeviceToHost, st));
     CK(cudaStreamSynchronize(st));
-    for (int i = 0; i < n; ++i) out[i] = (int)r[i];
+    for (int i = 0; i < n; ++i) out[i] = (int)r[(size_t)i];
 }
 
 // greedy generation; use_spec=false is the plain T=1 path (same entry point so the two can be compared)
