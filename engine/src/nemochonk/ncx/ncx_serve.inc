@@ -475,13 +475,15 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         }
         if (!sids.empty()) {
             const int B = (int)sids.size();
+            static const bool b_gpu_cands = std::getenv("NCX_SAMPLE_GPU") && std::atoi(std::getenv("NCX_SAMPLE_GPU")) != 0;
+            static const bool b_spec_sampled = std::getenv("NCX_SPEC_SAMPLED") && std::atoi(std::getenv("NCX_SPEC_SAMPLED")) != 0;
             bool use_bmtp = (e.batch_mtp_k > 0);
             if (use_bmtp) {
                 bool any_elig = false;
                 for (int b = 0; b < B; ++b) {
                     const int s = sids[(size_t)b];
                     const auto& as = act[(size_t)s];
-                    if (as.temp <= 0.f && as.gen_cnt + 1 < as.max_new && e.slots[(size_t)s].pos + 2 < e.max_ctx && e.slots[(size_t)s].d_rb) {
+                    if ((as.temp <= 0.f || (b_spec_sampled && b_gpu_cands)) && as.gen_cnt + 1 < as.max_new && e.slots[(size_t)s].pos + 2 < e.max_ctx && e.slots[(size_t)s].d_rb) {
                         any_elig = true;
                         break;
                     }
@@ -498,7 +500,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                     // Keep total verified rows T_tot <= 8 so trunk qlin stays on row-invariant M <= 8 gemv_dm (bit-exact + fast)
                     const int k_win = (B >= 2) ? std::max(0, (8 / B) - 1) : e.batch_mtp_k;
                     const int k_cap = std::min(std::min(e.batch_mtp_k, k_win), std::min(as.max_new - as.gen_cnt - 1, e.max_ctx - pos0[(size_t)b] - 2));
-                    if (as.temp <= 0.f && k_cap >= 1 && e.slots[(size_t)s].d_rb) {
+                    if ((as.temp <= 0.f || (b_spec_sampled && b_gpu_cands)) && k_cap >= 1 && e.slots[(size_t)s].d_rb) {
                         ncx_lookup_draft(slot_live[(size_t)s], as.next_tok, k_cap, drafts[(size_t)b]);
                         if (!drafts[(size_t)b].empty()) {
                             if (e.slots[(size_t)s].mtp_live && e.mtp.loaded) {
@@ -527,6 +529,9 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                 e.logits(0, T_tot);
                 std::vector<int> am((size_t)T_tot);
                 e.argmax_rows(T_tot, am.data());
+                float max_temp = 0.f;
+                for (int b = 0; b < B; ++b) max_temp = std::max(max_temp, act[(size_t)sids[(size_t)b]].temp);
+                if (max_temp > 0.f && b_gpu_cands) e.row_cands(T_tot, 20.f * std::max(max_temp, 0.05f), true);
                 int row_off = 0;
                 for (int b = 0; b < B; ++b) {
                     const int s = sids[(size_t)b];
@@ -534,8 +539,18 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                     const int Lb = slot_lens[(size_t)b];
                     const int Kb = (int)drafts[(size_t)b].size();
                     if (as.temp > 0.f) {
-                        CK(cudaMemcpy(row.data(), e.d_logits + (size_t)row_off * VOCAB, (size_t)VOCAB * 4, cudaMemcpyDeviceToHost));
-                        am[(size_t)row_off] = ncx_sample(row, as.temp, as.top_p, as.min_p, as.top_k, as.rng);
+                        for (int j = 0; j <= Kb; ++j) {
+                            const int r = row_off + j;
+                            if (b_gpu_cands && e.h_cand_cnt[r] >= 1 && e.h_cand_cnt[r] <= Engine::CAND_CAP) {
+                                am[(size_t)r] = ncx_sample_cands(e.h_cand_ids.data() + (size_t)r * Engine::CAND_CAP,
+                                                                 e.h_cand_val.data() + (size_t)r * Engine::CAND_CAP,
+                                                                 e.h_cand_cnt[r], as.temp, as.top_p, as.min_p, as.top_k, as.rng);
+                            } else {
+                                CK(cudaMemcpy(row.data(), e.d_logits + (size_t)r * VOCAB, (size_t)VOCAB * 4, cudaMemcpyDeviceToHost));
+                                am[(size_t)r] = ncx_sample(row, as.temp, as.top_p, as.min_p, as.top_k, as.rng);
+                            }
+                            if (j < Kb && am[(size_t)r] != drafts[(size_t)b][(size_t)j]) break;
+                        }
                     }
                     int n_acc = 0;
                     while (n_acc < Kb && am[(size_t)(row_off + n_acc)] == drafts[(size_t)b][(size_t)n_acc]) ++n_acc;
@@ -597,11 +612,20 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                 e.argmax_rows(B, am.data());
             } else {
                 e.argmax_rows(B, am.data());
+                float max_temp = 0.f;
+                for (int b = 0; b < B; ++b) max_temp = std::max(max_temp, act[(size_t)sids[(size_t)b]].temp);
+                if (max_temp > 0.f && b_gpu_cands) e.row_cands(B, 20.f * std::max(max_temp, 0.05f), false);
                 for (int b = 0; b < B; ++b) {
                     auto& as = act[(size_t)sids[(size_t)b]];
                     if (as.temp > 0.f) {
-                        CK(cudaMemcpy(row.data(), e.d_logits + (size_t)b * VOCAB, (size_t)VOCAB * 4, cudaMemcpyDeviceToHost));
-                        am[(size_t)b] = ncx_sample(row, as.temp, as.top_p, as.min_p, as.top_k, as.rng);
+                        if (b_gpu_cands && e.h_cand_cnt[b] >= 1 && e.h_cand_cnt[b] <= Engine::CAND_CAP) {
+                            am[(size_t)b] = ncx_sample_cands(e.h_cand_ids.data() + (size_t)b * Engine::CAND_CAP,
+                                                             e.h_cand_val.data() + (size_t)b * Engine::CAND_CAP,
+                                                             e.h_cand_cnt[b], as.temp, as.top_p, as.min_p, as.top_k, as.rng);
+                        } else {
+                            CK(cudaMemcpy(row.data(), e.d_logits + (size_t)b * VOCAB, (size_t)VOCAB * 4, cudaMemcpyDeviceToHost));
+                            am[(size_t)b] = ncx_sample(row, as.temp, as.top_p, as.min_p, as.top_k, as.rng);
+                        }
                     }
                 }
             }
@@ -750,7 +774,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             size_t n10 = 0;
             for (int t : ids) n10 += (t == 10);
             if (n10 != total) { std::printf("ERR image_token_count %zu placeholders vs %zu image tokens\n", n10, total); std::fflush(stdout); continue; }
-            park_live();  // preserve the outgoing text conversation before cur_img flips to true
+            park_live_slot(slot);  // preserve the outgoing text conversation before cur_img flips to true
             cur_img = true;
             e.img_emb.swap(all);
             e.img_count = total;

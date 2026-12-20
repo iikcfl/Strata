@@ -356,6 +356,10 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
             bmtp = str((cfg.get("env") or {}).get("STRATA_BATCH_MTP") or os.environ.get("STRATA_BATCH_MTP") or "").strip()
             if bmtp.isdigit() and int(bmtp) >= 1:
                 out = [*out, "--batch-mtp", str(min(int(bmtp), 4))]
+        if "--conversation-cache-mib" not in out:
+            cc_mib = str((cfg.get("env") or {}).get("NCX_CONV_CACHE_MIB") or os.environ.get("NCX_CONV_CACHE_MIB") or "16384").strip()
+            if cc_mib.isdigit() and int(cc_mib) > 0:
+                out = [*out, "--conversation-cache-mib", cc_mib]
     return out
 
 
