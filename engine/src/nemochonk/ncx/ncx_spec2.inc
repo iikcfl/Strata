@@ -242,6 +242,9 @@ struct Spec2 {
         double t_draft = 0, t_verify = 0;
     } st;
 
+    // NCX_SPEC_SAMPLED=1 at temperature > 0: the token drawn from row i of the verify window (rows are asked in order, never past the first rejected draft)
+    std::function<int(int)> sample;
+    float sample_cut = 20.f;
     explicit Spec2(Engine& eng) : e(eng) {
         cfg.mtp_gate = e.acfg.spec_gate;  // per-class policy (ncx_arch.hpp); the env overrides below win
         cfg.rho0 = e.acfg.spec_rho0;

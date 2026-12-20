@@ -2679,13 +2679,13 @@ class StrataEngine:
                             self.slot_cv.wait(timeout=wait_t)
                         yield None
                     solo = True
-                elif getattr(self, "inkling_engine", False) and self.batch > 1:
+                elif (getattr(self, "inkling_engine", False) or getattr(self, "nemochonk_engine", False)) and self.batch > 1:
                     solo = alone and left > 1 and not embeddings and self._inkling_route(prompt) == 0
                 else:
                     solo = alone and left > 1 and not (not embeddings and self._turn_in_slot(prompt))
                 if solo:
                     arrival = None   # a promotion from solo is a continuation
-                    if getattr(self, "inkling_engine", False) and self.batch:
+                    if (getattr(self, "inkling_engine", False) or getattr(self, "nemochonk_engine", False)) and self.batch:
                         if (self.batch == 1 and not self._side_note_said and len(self.slot_held[0]) >= self.SIDE_REQUEST_MIN
                                 and len(prompt) < self.SIDE_REQUEST_MIN and self._slot_prefix(0, prompt, {}) < self.INKLING_ROUTE_MIN):
                             self._side_note_said = True     # once per server run
@@ -2774,6 +2774,8 @@ class StrataEngine:
                             reused0 = (self.last or {}).get("reused")
                         carry_leg(carry, self.last)         # #1869: the solo leg's figures; the slot's admission (a copy of
                                                             # the held prefix: prompt_read 1) and BDONE replace them
+                        if solo_leg is not None and solo_leg[2] == self.gen and len(self.slot_held):
+                            self.slot_held[0] = (solo_leg[0] + out[solo_leg[1]:-1]) if len(out) > solo_leg[1] else []
                         prompt = list(ids) + out            # promoted: it continues in a batch slot from here
                 while True:
                     if slot is None:
@@ -3175,6 +3177,16 @@ class StrataEngine:
             if n >= 1 and len(prompt) > n and prompt[:n] == ck[:n]:
                 return n
             return 0
+        if getattr(self, "nemochonk_engine", False):
+            # ncx checkpoints the end of every prompt (ncx_serve.inc add_ckpt), so a multi-turn continuation that strips
+            # <think>...</think> still matches the entire prior prompt verbatim (or minus a trailing [THINK] token).
+            ck = self.slot_prompt[b]
+            n = len(ck)
+            if n >= 1 and len(prompt) > n and prompt[:n] == ck:
+                return n
+            if n >= 2 and len(prompt) > n - 1 and prompt[:n - 1] == ck[:n - 1]:
+                return n - 1
+            return 0
         if self.TURN_ID not in h:
             return 0
         lo = self._slot_agree(b, prompt, agreed)
@@ -3210,7 +3222,7 @@ class StrataEngine:
         """A free slot for `prompt` (the caller holds slot_cv): the one whose held tokens are the longest start of the
         prompt (the engine then reads only the rest), else an empty one, else the one used longest ago - so the
         conversations other slots hold stay for their next turns.  None: every slot is busy."""
-        if patience_until is not None and getattr(self, "inkling_engine", False) and time.monotonic() < patience_until:
+        if patience_until is not None and (getattr(self, "inkling_engine", False) or getattr(self, "nemochonk_engine", False)) and time.monotonic() < patience_until:
             # a second pass of a request (the thinking budget's wrap-up: the prompt plus what the first pass wrote plus the wrap-up) arrives while
             # the first pass's slot is still being released: it waits for that slot, instead of taking the only free one (the chat's) and wiping it
             for b in range(self.batch):
@@ -3236,7 +3248,7 @@ class StrataEngine:
         best = max(free, key=held_prefix)
         # #7226: slot 0 holds a long chat and another slot is free: the drafter's preference gives way (the chat keeps its slot; the request takes an empty or the
         # least recently used slot below).  STRATA_INKLING_KEEP_CHATS=0 brings back the 0.2.22 rule.
-        keep0 = getattr(self, "inkling_engine", False) and self._keeps_slot0_chat() and any(b != 0 for b in free)
+        keep0 = (getattr(self, "inkling_engine", False) or getattr(self, "nemochonk_engine", False)) and self._keeps_slot0_chat() and any(b != 0 for b in free)
         if self.drafter_in_slot_zero() and 0 in free and not keep0 and (best == 0 or held_prefix(best) < self.SLOT0_PREFIX_MAX):
             # the DSpark drafter exists only for slot 0 (the engine's spec step and tap ingest are slot 0 only), so a lone request drafts only there. Nothing
             # worth keeping (a held start of fewer than SLOT0_PREFIX_MAX tokens re-prefills in well under a second) beats slot 0; a real conversation keeps its slot
