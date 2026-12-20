@@ -464,9 +464,9 @@ def check_parallel(s: LaunchSettings, *, vram_gb: float | None, fitted: int | No
                               "Other requests wait their turn. Inkling-2-Mini runs up to 64 at once."))
         return out
     if s.family == "nemochonk":
-        if int(s.parallel) > 1:
-            out.append(Notice("warn", f"NemoChonk-Nano-95B-A7B answers one request at a time with this engine, so --parallel {s.parallel} is not used.",
-                              "Other requests wait their turn. Inkling-2-Mini runs up to 64 at once."))
+        if int(s.parallel) > 8:
+            out.append(Notice("warn", f"{s.parallel} requests at once is more than the NemoChonk ncx engine runs: it keeps 8.",
+                              "The others wait their turn. Inkling-2-Mini runs up to 64 at once."))
         return out
     if s.family == "qwen4-35b-a3b":
         return qwen4_parallel_notices(s, vram_gb=vram_gb, ram_gb=ram_gb, vendor=vendor)
