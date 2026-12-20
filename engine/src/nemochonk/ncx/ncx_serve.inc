@@ -224,6 +224,45 @@ static size_t ncx_park_restore(Engine& e, int slot, const NcxParkedConv& p, cons
     return h2d_bytes;
 }
 
+static size_t ncx_clone_slot_prefix(Engine& e, int src, int dst, const NcxCkpt& ck, bool& mtp_restored) {
+    const int pc = (int)ck.toks.size();
+    e.reset_slot(dst);
+    if (e.mtp.loaded && (dst == 0 || e.batch_mtp_k > 0)) { e.mtp.mpos = 0; e.slots[(size_t)dst].mtp_mpos = 0; }
+    e.ensure_slot_kv(dst, pc);
+    e.bind_slot(dst);
+    if (e.mtp.loaded) e.bind_mtp_slot(dst);
+    const auto& ss = e.slots[(size_t)src];
+    const auto& ds = e.slots[(size_t)dst];
+    const size_t kc_b = (size_t)pc * ATT_HD * 2;
+    const size_t vc_b = kc_b;
+    const size_t ikc_b = (size_t)pc * IDX_HD * 2;
+    size_t d2d_bytes = 0;
+    for (size_t li = 0; li < e.L.size(); ++li) {
+        if (e.L[li].mixer != 2) continue;
+        CK(cudaMemcpyAsync(ds.dsa[li].kc, ss.dsa[li].kc, kc_b, cudaMemcpyDeviceToDevice, e.st));
+        CK(cudaMemcpyAsync(ds.dsa[li].vc, ss.dsa[li].vc, vc_b, cudaMemcpyDeviceToDevice, e.st));
+        CK(cudaMemcpyAsync(ds.dsa[li].ikc, ss.dsa[li].ikc, ikc_b, cudaMemcpyDeviceToDevice, e.st));
+        d2d_bytes += kc_b + vc_b + ikc_b;
+    }
+    NcxCkpt eff_ck = ck;
+    const int mpc = pc - 1;
+    mtp_restored = false;
+    if (e.mtp.loaded && ck.mtp_ok && mpc > 0 && ss.mtp_kc && ds.mtp_kc && ss.mtp_mpos >= mpc) {
+        const size_t mkc_b = (size_t)mpc * ATT_HD * 2;
+        const size_t mvc_b = mkc_b;
+        const size_t mikc_b = (size_t)mpc * IDX_HD * 2;
+        CK(cudaMemcpyAsync(ds.mtp_kc, ss.mtp_kc, mkc_b, cudaMemcpyDeviceToDevice, e.st));
+        CK(cudaMemcpyAsync(ds.mtp_vc, ss.mtp_vc, mvc_b, cudaMemcpyDeviceToDevice, e.st));
+        CK(cudaMemcpyAsync(ds.mtp_ikc, ss.mtp_ikc, mikc_b, cudaMemcpyDeviceToDevice, e.st));
+        d2d_bytes += mkc_b + mvc_b + mikc_b;
+        mtp_restored = true;
+    } else {
+        eff_ck.mtp_ok = false;
+    }
+    ncx_ckpt_restore(e, eff_ck);
+    return d2d_bytes;
+}
+
 // host sampler over the top candidates of one logits row (temperature, top_k, top_p, min_p)
 static int ncx_sample(const std::vector<float>& lg, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
     const int NC = 512;
@@ -459,6 +498,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             if (!act[(size_t)s].active) continue;
             if (q.bstop[s].load()) {
                 e.bind_slot(s);
+                if (e.mtp.loaded) e.bind_mtp_slot(s);
                 cur_img = act[(size_t)s].has_img;
                 add_ckpt_slot(s);
                 const double tg_ms = (now_s() - act[(size_t)s].tg0) * 1000.0;
@@ -578,13 +618,14 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                         else if (q.bstop[s].load()) { finished = true; fin = "cancel"; }
                         else if (as.gen_cnt >= as.max_new || e.slots[(size_t)s].pos + 1 >= e.max_ctx) { finished = true; fin = "length"; }
                     }
-                    if (!finished && e.slots[(size_t)s].mtp_live && e.mtp.loaded) {
+                    if (e.slots[(size_t)s].mtp_live && e.mtp.loaded) {
                         e.bind_mtp_slot(s);
                         if (n_acc > 0) mtp_kv_only(e, drafts[(size_t)b].data(), e.d_final_h + (size_t)row_off * H, n_acc);
                         CK(cudaMemcpyAsync(e.mtp.h_prev, e.d_final_h + (size_t)(row_off + n_acc) * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, e.st));
                     }
                     if (finished) {
                         e.bind_slot(s);
+                        if (e.mtp.loaded) e.bind_mtp_slot(s);
                         cur_img = as.has_img;
                         add_ckpt_slot(s);
                         const double tg_ms = (now_s() - as.tg0) * 1000.0;
@@ -641,6 +682,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                 if (is_eos || is_cancel || is_len) {
                     const char* fin = is_eos ? "stop" : is_cancel ? "cancel" : "length";
                     e.bind_slot(s);
+                    if (e.mtp.loaded) e.bind_mtp_slot(s);
                     cur_img = as.has_img;
                     add_ckpt_slot(s);
                     const double tg_ms = (now_s() - as.tg0) * 1000.0;
@@ -747,6 +789,8 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         // ---- choose the checkpoint to resume from ----
         int reused = 0;
         const NcxCkpt* best = nullptr;
+        int best_peer_slot = -1;
+        const NcxCkpt* best_peer_ckpt = nullptr;
         NcxParkedConv* best_parked = nullptr;
         const NcxCkpt* best_parked_ckpt = nullptr;
         const bool has_img = !image_paths.empty();
@@ -790,6 +834,22 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                 if (ncx_lcp(c.toks, ids, pc) < pc) continue;
                 if (!best || pc > best->toks.size()) best = &c;
             }
+            // Cross-slot live VRAM prefix search (e.g. GEN->BGEN handoff or concurrent subagent sharing repo prefix)
+            for (int j = 0; j < nslots; ++j) {
+                if (j == slot) continue;
+                const auto& jlive = slot_live[(size_t)j];
+                const int jpos = (e.cur_slot == j) ? e.pos : e.slots[(size_t)j].pos;
+                for (auto& c : slot_cks[(size_t)j]) {
+                    const size_t pc = c.toks.size();
+                    if (pc >= ids.size() || pc > (size_t)jpos || pc > jlive.size()) continue;
+                    if (ncx_lcp(c.toks, jlive, pc) < pc) continue;
+                    if (ncx_lcp(c.toks, ids, pc) < pc) continue;
+                    if (!best_peer_ckpt || pc > best_peer_ckpt->toks.size()) {
+                        best_peer_slot = j;
+                        best_peer_ckpt = &c;
+                    }
+                }
+            }
             if (conv_on) {
                 for (auto& pp : parked) {
                     for (auto& c : pp->ckpts) {
@@ -809,7 +869,39 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         bool mtp_live = slot_mtp_ok;
         if (e.mtp.loaded) e.bind_mtp_slot(slot);
         bool have_prev = false;
-        if (best_parked && best_parked_ckpt && (!best || best_parked_ckpt->toks.size() > best->toks.size())) {
+        const size_t len_own = best ? best->toks.size() : 0;
+        const size_t len_peer = best_peer_ckpt ? best_peer_ckpt->toks.size() : 0;
+        const size_t len_park = best_parked_ckpt ? best_parked_ckpt->toks.size() : 0;
+        if (len_peer > len_own && len_peer >= len_park) {
+            park_live_slot(slot);
+            cur_img = false;
+            const NcxCkpt peer_ck = *best_peer_ckpt;
+            const int src_slot = best_peer_slot;
+            if (!peer_ck.mtp_ok) mtp_live = false;
+            have_prev = true;
+            const double tc0 = now_s();
+            bool mtp_restored = false;
+            const size_t d2d_bytes = ncx_clone_slot_prefix(e, src_slot, slot, peer_ck, mtp_restored);
+            if (!mtp_restored) mtp_live = false;
+            reused = (int)peer_ck.toks.size();
+            live = peer_ck.toks;
+            cks.clear();
+            for (const auto& c : slot_cks[(size_t)src_slot]) {
+                if (c.toks.size() <= (size_t)reused && ncx_lcp(c.toks, live, c.toks.size()) == c.toks.size()) {
+                    NcxCkpt copy = c;
+                    copy.used = ++clock;
+                    cks.push_back(std::move(copy));
+                }
+            }
+            while ((int)cks.size() > max_ckpts) {
+                size_t v = 0;
+                for (size_t i = 1; i < cks.size(); ++i) if (cks[i].toks.size() < cks[v].toks.size()) v = i;
+                cks.erase(cks.begin() + (long)v);
+            }
+            std::fprintf(stderr, "[ncx] slot-clone: slot %d -> slot %d (%d tokens, %.1f MiB D2D) in %.1f ms\n",
+                         src_slot, slot, reused, d2d_bytes / 1048576.0, (now_s() - tc0) * 1000.0);
+            std::printf("RESUME %d\n", reused);
+        } else if (best_parked && best_parked_ckpt && len_park > len_own) {
             best_parked->used = ++park_clock;
             park_live_slot(slot, best_parked);
             cur_img = false;
