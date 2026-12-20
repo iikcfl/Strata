@@ -343,14 +343,19 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     out = memory_args(_pack_keys(args, cfg, [str(a) for a in mine]), cfg, [str(a) for a in mine])
     model = next((str(out[i + 1]) for i, a in enumerate(out[:-1]) if a == "--model"), "")
     n_par = cfg.get("parallel")
-    if (model.lower().endswith(".strata") and str(cfg.get("backend") or "").lower() != "metal"
-            and isinstance(n_par, int) and not isinstance(n_par, bool) and n_par >= 2
-            and "--batch" not in out and "--slots" not in out):
-        out = [*out, "--batch", str(min(n_par, 8))]
-    if model.lower().endswith(".strata") and "--batch" in out and "--batch-mtp" not in out:
-        bmtp = str((cfg.get("env") or {}).get("STRATA_BATCH_MTP") or os.environ.get("STRATA_BATCH_MTP") or "").strip()
-        if bmtp.isdigit() and int(bmtp) >= 1:
-            out = [*out, "--batch-mtp", str(min(int(bmtp), 4))]
+    if model.lower().endswith(".strata") and str(cfg.get("backend") or "").lower() != "metal":
+        if len(_gpu_indices(cfg)) >= 2 and "--peer-device" not in out and "--peer-auto" not in out:
+            out = [*out, "--peer-auto"]
+        if "--dmtp5" not in out and str(cfg.get("drafting") or os.environ.get("DRAFTING") or "").lower() in ("mtp", "on"):
+            cand = Path(model).parent / "NemoChonk-Nano-95B-A7B-DMTP5.strata"
+            if cand.is_file():
+                out = [*out, "--dmtp5", str(cand)]
+        if isinstance(n_par, int) and not isinstance(n_par, bool) and n_par >= 2 and "--batch" not in out and "--slots" not in out:
+            out = [*out, "--batch", str(min(n_par, 8))]
+        if "--batch" in out and "--batch-mtp" not in out:
+            bmtp = str((cfg.get("env") or {}).get("STRATA_BATCH_MTP") or os.environ.get("STRATA_BATCH_MTP") or "").strip()
+            if bmtp.isdigit() and int(bmtp) >= 1:
+                out = [*out, "--batch-mtp", str(min(int(bmtp), 4))]
     return out
 
 
