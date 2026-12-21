@@ -1357,6 +1357,13 @@ struct Engine {
             return;
         }
         if (M <= 8 && ncx::gemv_dm_supported(w.K)) { ncx::launch_gemv_dm_f32(w.q, w.sc, x, M, w.N, w.K, w.fwht, y, st); return; }
+        if (M > 8 && M <= 16 && ncx::gemv_dm_supported(w.K)) {
+            for (int r0 = 0; r0 < M; r0 += 8) {
+                const int mm = std::min(8, M - r0);
+                ncx::launch_gemv_dm_f32(w.q, w.sc, x + (size_t)r0 * w.K, mm, w.N, w.K, w.fwht, y + (size_t)r0 * w.N, st);
+            }
+            return;
+        }
         static const bool head_split = std::getenv("NCX_HEAD_SPLIT") != nullptr && std::atoi(std::getenv("NCX_HEAD_SPLIT")) != 0;
         if (M == 1 && w.N >= 65536 && head_split) {  // sp-trunk: the LM head prepares x once (the fused kernel repeats the prologue in each of its 32768 blocks)
             ncx::launch_xprep(x, M, w.K, w.fwht, d_xh, st);
@@ -1953,7 +1960,8 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     idx_scores_elems = (size_t)std::min(Tmax, idx_tile()) * (size_t)max_ctx;
     d_idx_scores = dalloc<float>(idx_scores_elems);
     d_idx_topk_scratch = dalloc<uint32_t>((size_t)2052 + (size_t)max_ctx);
-    logit_rows = std::max(want_golden ? std::min(Tmax, 128) : 8, std::max(8, batch_slots));
+    const int min_lrows = (batch_slots >= 2) ? 16 : 8;
+    logit_rows = std::max(want_golden ? std::min(Tmax, 128) : min_lrows, std::max(min_lrows, batch_slots));
     d_logits = dalloc<float>((size_t)logit_rows * VOCAB);
     d_xh = dalloc<float>((size_t)8 * 12288);
     wscratch_elems = std::max<size_t>(wscratch_elems, 1);
@@ -4814,7 +4822,9 @@ void Engine::run_gdp_batch(Layer& l, int li, const int* slot_ids, const int* slo
     pmark("g_pre");
     qlin(g.w_in, d_normed, T_tot, d_gdp_fused);
     pmark("g_in");
-    const bool rec_commit = record_hist && T_tot <= HIST_SLOTS && GDP_QK == 128 && GDP_V == 64 && GDP_HH == 3;
+    bool lb_ok = true;
+    if (slot_lens) for (int b = 0; b < B; ++b) if (slot_lens[b] > HIST_SLOTS) { lb_ok = false; break; }
+    const bool rec_commit = record_hist && lb_ok && GDP_QK == 128 && GDP_V == 64 && GDP_HH == 3;
     if (rec_commit) {
         int off = 0;
         for (int b = 0; b < B; ++b) {
@@ -4933,7 +4943,7 @@ void Engine::run_dsa_batch(Dsa& d, int li, const int* slot_ids, const int* slot_
 }
 
 void Engine::forward_impl(const int* ids, int T, const int* batch_slot_ids, const int* batch_slot_lens, int n_slots_active) {
-    if (pp_on && T <= 8) pp_end();  // decode steps / verify windows run on the captured graphs of the small scratch
+    if (pp_on && (T <= 8 || batch_slot_ids != nullptr)) pp_end();  // decode steps / verify windows run on the small scratch
     ++promo_gen;
     if (batch_slot_ids) {
         if (T > (pp_on ? Tcap : Tmax)) { std::fprintf(stderr, "forward_batch: T=%d exceeds Tmax=%d\n", T, Tmax); std::exit(4); }
@@ -5859,7 +5869,10 @@ int main(int argc, char** argv) {
                 }
                 if (act_s.empty()) break;
                 const int nb = (int)act_s.size();
-                const int k_win = (nb >= 2) ? std::max(0, (HIST_SLOTS / nb) - 1) : e.batch_mtp_k;
+                static const int batch_verify_max_t = std::getenv("NCX_BATCH_VERIFY_MAX_T")
+                    ? std::max(8, std::min(ncx::PeerExperts::kDirectMaxT, std::atoi(std::getenv("NCX_BATCH_VERIFY_MAX_T"))))
+                    : HIST_SLOTS;
+                const int k_win = (nb >= 2) ? std::max(0, (batch_verify_max_t / nb) - 1) : e.batch_mtp_k;
                 drafts.resize((size_t)nb);
                 slens.resize((size_t)nb);
                 for (int i = 0; i < nb; ++i) {

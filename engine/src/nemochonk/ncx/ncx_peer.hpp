@@ -68,13 +68,13 @@ public:
     void finish(int moe_slot, int T, const int32_t* d_ids0, const float* d_wts0, const ExpertScratch& xs0, __nv_bfloat16* d_z_out,
                 cudaStream_t st0);
 
-    // ---- direct mode (decode, T <= 8): no events, no host calls per layer. The two cards hand over through a mailbox in pinned
+    // ---- direct mode (decode / batched verify, T <= 16): no events, no host calls per layer. The two cards hand over through a mailbox in pinned
     // host memory and poll its flags from inside kernels, so the whole decode step is CUDA-graph capturable on both cards
     // (the PR engine's STRATA_PEER_DIRECT_SIGNAL idea). begin_token() launches the peer card's graph for the whole token and must
     // be called once at the start of every forward() before the first dispatch(); it does nothing when use_direct(T) is false.
     bool use_direct(int T) const { return direct_ && T <= kDirectMaxT; }
     void begin_token(int T, float clamp);
-    static constexpr int kDirectMaxT = 8;
+    static constexpr int kDirectMaxT = 16;
 
 private:
     bool upload(const Pack& pack, const PeerPlan& plan, int first_rank, std::string& err);
