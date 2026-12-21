@@ -83,9 +83,9 @@ __global__ void k_combine_peer_reduced(const float* __restrict__ y0, const float
 struct Mailbox {
     uint32_t in_flag;  uint32_t pad0[31];   // written by the primary: call number whose inputs are ready
     uint32_t out_flag; uint32_t pad1[31];   // written by the peer: call number whose rows are ready
-    int32_t ids[8 * 10];
-    uint16_t lat[8 * 768];
-    float y[8 * 10 * 768];
+    int32_t ids[PeerExperts::kDirectMaxT * 10];
+    uint16_t lat[PeerExperts::kDirectMaxT * 768];
+    float y[PeerExperts::kDirectMaxT * 10 * 768];
     unsigned long long dbg[64][8];  // NCX_PEER_TIME: globaltimer stamps per call (seq % 64), see the kernels below
 };
 __device__ __forceinline__ unsigned long long gtimer() {

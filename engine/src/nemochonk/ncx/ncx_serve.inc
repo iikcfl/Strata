@@ -636,8 +636,11 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                 const int s = sids[(size_t)b];
                 auto& as = act[(size_t)s];
                 pos0[(size_t)b] = e.slots[(size_t)s].pos;
-                // Keep total verified rows T_tot <= HIST_SLOTS (8) for row-invariant dp4a/dm decode kernels
-                const int k_win = (B >= 2) ? std::max(0, (HIST_SLOTS / B) - 1) : e.batch_mtp_k;
+                // Keep total verified rows T_tot <= NCX_BATCH_VERIFY_MAX_T (default HIST_SLOTS=8 for fastest dp4a/gemv_dm decode; override up to 16)
+                static const int batch_verify_max_t = std::getenv("NCX_BATCH_VERIFY_MAX_T")
+                    ? std::max(8, std::min(ncx::PeerExperts::kDirectMaxT, std::atoi(std::getenv("NCX_BATCH_VERIFY_MAX_T"))))
+                    : HIST_SLOTS;
+                const int k_win = (B >= 2) ? std::max(0, (batch_verify_max_t / B) - 1) : e.batch_mtp_k;
                 const int k_cap = std::min(std::min(e.batch_mtp_k, k_win), std::min(as.max_new - as.gen_cnt - 1, e.max_ctx - pos0[(size_t)b] - 2));
                 if ((as.temp <= 0.f || (b_spec_sampled && b_gpu_cands)) && k_cap >= 1 && e.slots[(size_t)s].d_gdp_commit) {
                     ncx_lookup_draft(slot_live[(size_t)s], as.next_tok, k_cap, drafts[(size_t)b]);
@@ -1004,7 +1007,8 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             e.img_active = has_new_img_tokens;
         }
         const double t0 = now_s();
-        const bool slot_mtp_ok = e.mtp.loaded && (slot == 0 || e.batch_mtp_k > 0) && (g_serve_spec || e.batch_mtp_k > 0) && !has_new_img_tokens;
+        static const bool mtp_on_img = !std::getenv("NCX_MTP_IMG") || std::atoi(std::getenv("NCX_MTP_IMG")) != 0;
+        const bool slot_mtp_ok = e.mtp.loaded && (slot == 0 || e.batch_mtp_k > 0) && (g_serve_spec || e.batch_mtp_k > 0) && (mtp_on_img || !has_new_img_tokens);
         bool mtp_live = slot_mtp_ok;
         bool have_prev = false;
         if (use_peer) {
@@ -1111,7 +1115,12 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             if (to4k < T) T = to4k;
             if (ppc > tmax && T <= 8 && o + T < n) T = std::min(n - o, 9);
             e.forward(ids.data() + o, T);
-            if (mtp_live) mtp_prefill_chunk(e, ids.data(), o, T, n, have_prev);
+            if (mtp_live) {
+                const bool img_save = e.img_active;
+                e.img_active = false;
+                mtp_prefill_chunk(e, ids.data(), o, T, n, have_prev);
+                e.img_active = img_save;
+            }
             o += T;
             if (o == n) e.logits(T - 1, 1);
             if (o < n && o % 4096 == 0) { std::vector<int> save(live); live.resize((size_t)o); add_ckpt(); live = std::move(save); }
