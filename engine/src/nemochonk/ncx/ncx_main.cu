@@ -4820,7 +4820,28 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
 void Engine::run_gdp_batch(Layer& l, int li, const int* slot_ids, const int* slot_lens, int B, int T_tot, bool skip_wo) {
     Gdp& g = l.gdp;
     pmark("g_pre");
-    qlin(g.w_in, d_normed, T_tot, d_gdp_fused);
+    if (g.split_in) {
+#if !defined(STRATA_USE_HIP)
+        if (T_tot <= 8 && g.w_in_parts[0].is_iq() && g.w_in_parts[1].is_iq() && g.w_in_parts[2].is_iq() &&
+            g.w_in_parts[3].is_iq() && g.w_in_parts[4].bf && g.w_in_parts[5].bf) {
+            const int codes[4] = {g.w_in_parts[0].code, g.w_in_parts[1].code, g.w_in_parts[2].code, g.w_in_parts[3].code};
+            const uint8_t* raws[4] = {g.w_in_parts[0].raw, g.w_in_parts[1].raw, g.w_in_parts[2].raw, g.w_in_parts[3].raw};
+            const int ns[4] = {DQ, DK, DV, DG};
+            ncx::launch_gdp_in_iq6(codes, raws, ns, g.w_in_parts[4].bf, DD, g.w_in_parts[5].bf, DB, d_normed, T_tot, H, d_gdp_fused, st);
+        } else
+#endif
+        {
+            qlin(g.w_in_parts[0], d_normed, T_tot, d_gdp_q);
+            qlin(g.w_in_parts[1], d_normed, T_tot, d_gdp_k);
+            qlin(g.w_in_parts[2], d_normed, T_tot, d_gdp_v);
+            qlin(g.w_in_parts[3], d_normed, T_tot, d_gdp_gate);
+            qlin(g.w_in_parts[4], d_normed, T_tot, d_gdp_decay);
+            qlin(g.w_in_parts[5], d_normed, T_tot, d_gdp_beta);
+            ncx::launch_pack_6_bf16(d_gdp_q, DQ, d_gdp_k, DK, d_gdp_v, DV, d_gdp_gate, DG, d_gdp_decay, DD, d_gdp_beta, DB, d_gdp_fused, T_tot, st);
+        }
+    } else {
+        qlin(g.w_in, d_normed, T_tot, d_gdp_fused);
+    }
     pmark("g_in");
     bool lb_ok = true;
     if (slot_lens) for (int b = 0; b < B; ++b) if (slot_lens[b] > HIST_SLOTS) { lb_ok = false; break; }
